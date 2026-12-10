@@ -485,17 +485,7 @@ func AddContainerInstancesToTasks(svc *ecs.Client, svcec2 *ec2.Client, taskList 
 	return taskList, nil
 }
 
-// isStillServing tells whether a task that ECS has been asked to stop is still
-// up: RUNNING, or DEACTIVATING while it is deregistered from its load balancer.
-func isStillServing(task ecstypes.Task) bool {
-	if task.LastStatus == nil {
-		return false
-	}
-	return *task.LastStatus == "RUNNING" || *task.LastStatus == "DEACTIVATING"
-}
-
-// GetTasksOfClusters returns the tasks of a list of Clusters: the running ones and
-// those being stopped that are still serving.
+// GetTasksOfClusters returns the EC2 tasks running in a list of Clusters.
 func GetTasksOfClusters(svc *ecs.Client, clusterArns []*string) ([]ecstypes.Task, error) {
 	jobs := make(chan *string, len(clusterArns))
 	results := make(chan struct {
@@ -506,60 +496,42 @@ func GetTasksOfClusters(svc *ecs.Client, clusterArns []*string) ([]ecstypes.Task
 	for w := 1; w <= 4; w++ {
 		go func() {
 			for clusterArn := range jobs {
+				input := &ecs.ListTasksInput{
+					Cluster: clusterArn,
+				}
 				finalOutput := &ecs.DescribeTasksOutput{}
-				seen := map[string]bool{}
 				var err error
-				// A task that ECS is stopping stays up, and keeps serving, until it is
-				// deregistered from its load balancer: list those tasks too.
-				for _, desiredStatus := range []ecstypes.DesiredStatus{ecstypes.DesiredStatusRunning, ecstypes.DesiredStatusStopped} {
-					input := &ecs.ListTasksInput{
-						Cluster:       clusterArn,
-						DesiredStatus: desiredStatus,
-					}
-					for {
-						output, err1 := svc.ListTasks(context.Background(), input)
-						if err1 != nil {
-							err = err1
-							log.Printf("Error listing tasks of cluster %s: %s", *clusterArn, err)
-							break
-						}
-						if len(output.TaskArns) == 0 {
-							break
-						}
-						log.Printf("Inspected cluster %s, found %d tasks with desired status %s", *clusterArn, len(output.TaskArns), desiredStatus)
-						inDescribe := &ecs.DescribeTasksInput{
-							Cluster: clusterArn,
-							Tasks:   output.TaskArns,
-						}
-						descOutput, err2 := svc.DescribeTasks(context.Background(), inDescribe)
-						if err2 != nil {
-							err = err2
-							log.Printf("Error describing tasks of cluster %s: %s", *clusterArn, err)
-							break
-						}
-						log.Printf("Described %d tasks in cluster %s", len(descOutput.Tasks), *clusterArn)
-						if len(descOutput.Failures) > 0 {
-							log.Printf("Described %d failures in cluster %s", len(descOutput.Failures), *clusterArn)
-						}
-						for _, task := range descOutput.Tasks {
-							if desiredStatus == ecstypes.DesiredStatusStopped && !isStillServing(task) {
-								continue
-							}
-							if seen[*task.TaskArn] {
-								continue
-							}
-							seen[*task.TaskArn] = true
-							finalOutput.Tasks = append(finalOutput.Tasks, task)
-						}
-						finalOutput.Failures = append(finalOutput.Failures, descOutput.Failures...)
-						if output.NextToken == nil {
-							break
-						}
-						input.NextToken = output.NextToken
-					}
-					if err != nil {
+				for {
+					output, err1 := svc.ListTasks(context.Background(), input)
+					if err1 != nil {
+						err = err1
+						log.Printf("Error listing tasks of cluster %s: %s", *clusterArn, err)
 						break
 					}
+					if len(output.TaskArns) == 0 {
+						break
+					}
+					log.Printf("Inspected cluster %s, found %d tasks", *clusterArn, len(output.TaskArns))
+					inDescribe := &ecs.DescribeTasksInput{
+						Cluster: clusterArn,
+						Tasks:   output.TaskArns,
+					}
+					descOutput, err2 := svc.DescribeTasks(context.Background(), inDescribe)
+					if err2 != nil {
+						err = err2
+						log.Printf("Error describing tasks of cluster %s: %s", *clusterArn, err)
+						break
+					}
+					log.Printf("Described %d tasks in cluster %s", len(descOutput.Tasks), *clusterArn)
+					if len(descOutput.Failures) > 0 {
+						log.Printf("Described %d failures in cluster %s", len(descOutput.Failures), *clusterArn)
+					}
+					finalOutput.Tasks = append(finalOutput.Tasks, descOutput.Tasks...)
+					finalOutput.Failures = append(finalOutput.Failures, descOutput.Failures...)
+					if output.NextToken == nil {
+						break
+					}
+					input.NextToken = output.NextToken
 				}
 				results <- struct {
 					out *ecs.DescribeTasksOutput
